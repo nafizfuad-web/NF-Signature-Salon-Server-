@@ -91,6 +91,8 @@ export function formatAppointment(appointment: AppointmentLike) {
 
 export interface TransactionLike {
     _id: unknown;
+    transactionId?: string;
+    invoiceNumber?: string;
     appointment: unknown;
     customer: unknown;
     service?: unknown;
@@ -100,6 +102,8 @@ export interface TransactionLike {
     displayPrice?: string;
     amount: number;
     currency: string;
+    baseAmountUsd?: number;
+    exchangeRate?: number;
     amountBasis: string;
     paymentMethod: string;
     provider: string;
@@ -110,6 +114,8 @@ export interface TransactionLike {
     environment: string;
     simulated: boolean;
     simulationOutcome?: string;
+    verificationAttempts?: number;
+    verifiedAt?: Date;
     failureReason?: string;
     checkoutUrl?: string;
     providerSessionId?: string;
@@ -125,8 +131,17 @@ export interface TransactionLike {
 }
 
 export function formatTransaction(transaction: TransactionLike) {
+    const resolvedTransactionId =
+        transaction.transactionId ??
+        transaction.providerReference ??
+        `TRX-${String(transaction._id)}`;
+
     return {
         id: String(transaction._id),
+        transactionId: resolvedTransactionId,
+        ...(transaction.invoiceNumber
+            ? { invoiceNumber: transaction.invoiceNumber }
+            : {}),
         appointmentId: String(transaction.appointment),
         customerId: String(transaction.customer),
         ...(transaction.service ? { serviceId: String(transaction.service) } : {}),
@@ -136,6 +151,12 @@ export function formatTransaction(transaction: TransactionLike) {
         ...(transaction.displayPrice ? { displayPrice: transaction.displayPrice } : {}),
         amount: transaction.amount,
         currency: transaction.currency,
+        ...(transaction.baseAmountUsd !== undefined
+            ? { baseAmountUsd: transaction.baseAmountUsd }
+            : {}),
+        ...(transaction.exchangeRate !== undefined
+            ? { exchangeRate: transaction.exchangeRate }
+            : {}),
         amountBasis: transaction.amountBasis,
         paymentMethod: transaction.paymentMethod,
         provider: transaction.provider,
@@ -151,6 +172,12 @@ export function formatTransaction(transaction: TransactionLike) {
         simulated: transaction.simulated,
         ...(transaction.simulationOutcome
             ? { simulationOutcome: transaction.simulationOutcome }
+            : {}),
+        ...(transaction.verificationAttempts !== undefined
+            ? { verificationAttempts: transaction.verificationAttempts }
+            : {}),
+        ...(transaction.verifiedAt instanceof Date
+            ? { verifiedAt: transaction.verifiedAt.toISOString() }
             : {}),
         ...(transaction.failureReason ? { failureReason: transaction.failureReason } : {}),
         ...(transaction.checkoutUrl ? { checkoutUrl: transaction.checkoutUrl } : {}),

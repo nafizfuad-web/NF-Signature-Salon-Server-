@@ -409,11 +409,15 @@ async function settleSuccessInSession(
     }
 
     const payableAppointment = await loadAppointment(transaction.appointment, session);
-    if (!payableAppointment || payableAppointment.status !== "confirmed") {
+    if (
+        !payableAppointment ||
+        (payableAppointment.status !== "confirmed" &&
+            payableAppointment.status !== "pending")
+    ) {
         throw new PaymentStateError(
             409,
-            "appointment_not_confirmed",
-            "Only confirmed appointments can be paid.",
+            "appointment_not_payable",
+            "Only pending or confirmed appointments can be paid.",
         );
     }
 
@@ -421,7 +425,7 @@ async function settleSuccessInSession(
     let appointment = (await Appointment.findOneAndUpdate(
         {
             _id: transaction.appointment,
-            status: "confirmed",
+            status: { $in: ["pending", "confirmed"] },
             latestTransactionId: transaction._id,
             paymentStatus: { $ne: "paid" },
         },
@@ -526,11 +530,15 @@ async function settleSuccessFallback(options: {
     }
 
     const payableAppointment = await loadAppointment(transaction.appointment, null);
-    if (!payableAppointment || payableAppointment.status !== "confirmed") {
+    if (
+        !payableAppointment ||
+        (payableAppointment.status !== "confirmed" &&
+            payableAppointment.status !== "pending")
+    ) {
         throw new PaymentStateError(
             409,
-            "appointment_not_confirmed",
-            "Only confirmed appointments can be paid.",
+            "appointment_not_payable",
+            "Only pending or confirmed appointments can be paid.",
         );
     }
 
@@ -538,7 +546,7 @@ async function settleSuccessFallback(options: {
     let appointment = (await Appointment.findOneAndUpdate(
         {
             _id: transaction.appointment,
-            status: "confirmed",
+            status: { $in: ["pending", "confirmed"] },
             latestTransactionId: transaction._id,
             paymentStatus: { $ne: "paid" },
         },

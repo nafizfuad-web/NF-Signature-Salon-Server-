@@ -6,6 +6,7 @@
 // configured but intentionally report that provider approval/integration is
 // still required instead of pretending a payment succeeded.
 
+import crypto from "node:crypto";
 import mongoose from "mongoose";
 import { getServerConfig, type ServerConfig } from "./env";
 
@@ -90,13 +91,15 @@ export const PAYMENT_METHODS: readonly PaymentMethodDefinition[] = [
     },
 ] as const;
 
+export type PaymentCurrency = "USD" | "BDT";
+
 export interface PaymentRuntimeConfig {
     enabled: boolean;
     environment: "TEST";
     simulatorEnabled: boolean;
-    amount: number | null;
-    currency: "BDT";
-    amountBasis: "configured_test_demo";
+    exchangeRate: number;
+    currency: PaymentCurrency;
+    amountBasis: "service_price";
     reason: string | null;
 }
 
@@ -110,28 +113,134 @@ export interface PaymentMethodAvailability {
     reason: string | null;
     simulated: boolean;
     environment: "TEST" | "LIVE";
-    currency: "BDT";
+    currency: PaymentCurrency;
 }
 
 export interface PaymentMethodsPayload {
     enabled: boolean;
     environment: "TEST" | "LIVE";
-    currency: "BDT";
+    currency: PaymentCurrency;
+    exchangeRate: number;
     amount: number | null;
-    amountBasis: "configured_test_demo";
+    amountBasis: "service_price";
     simulated: boolean;
     methods: PaymentMethodAvailability[];
     reason: string | null;
 }
 
-function readDemoAmount(): number | null {
-    const raw = process.env.PAYMENT_TEST_DEMO_AMOUNT_BDT?.trim();
-    if (!raw) return null;
+export interface ResolvedBookingAmounts {
+    usd: number;
+    bdt: number;
+    exchangeRate: number;
+}
+
+export interface ComputedMethodCharge {
+    currency: PaymentCurrency;
+    amount: number;
+    baseAmountUsd: number;
+    exchangeRate: number;
+    amountBasis: "service_price" | "converted_bdt";
+}
+
+export const DEFAULT_USD_TO_BDT_RATE = 120;
+const DEFAULT_DEMO_VERIFICATION_CODE = "NF-DEMO-2026";
+
+export function getUsdToBdtRate(): number {
+    const raw = process.env.PAYMENT_USD_TO_BDT_RATE?.trim();
+    if (!raw) return DEFAULT_USD_TO_BDT_RATE;
     const value = Number(raw);
-    if (!Number.isFinite(value) || value <= 0 || !Number.isInteger(value) || value > 1_000_000) {
-        return null;
+    if (!Number.isFinite(value) || value <= 0 || value > 100_000) {
+        return DEFAULT_USD_TO_BDT_RATE;
     }
-    return value;
+    return Math.round(value * 100) / 100;
+}
+
+export function getDemoVerificationCode(): string {
+    const configured = process.env.PAYMENT_DEMO_VERIFICATION_CODE?.trim();
+    return configured || DEFAULT_DEMO_VERIFICATION_CODE;
+}
+
+export function verifyDemoVerificationCode(submitted: unknown): boolean {
+    if (typeof submitted !== "string") return false;
+    const normalizedSubmitted = submitted.trim();
+    if (!normalizedSubmitted || normalizedSubmitted.length > 64) return false;
+    const expected = getDemoVerificationCode();
+    const submittedHash = crypto.createHash("sha256").update(normalizedSubmitted).digest();
+    const expectedHash = crypto.createHash("sha256").update(expected).digest();
+    return crypto.timingSafeEqual(submittedHash, expectedHash);
+}
+
+function roundUsd(value: number): number {
+    return Math.round(value * 100) / 100;
+}
+
+function extractPositiveNumber(text: string): number | null {
+    const match = text.replace(/,/g, "").match(/(\d+(?:\.\d+)?)/);
+    if (!match) return null;
+    const parsed = Number(match[1]);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+export function resolveBookingAmounts(input: {
+    price?: string | undefined;
+    priceAmount?: number | undefined;
+    exchangeRate?: number | undefined;
+}): ResolvedBookingAmounts | null {
+    const exchangeRate = input.exchangeRate ?? getUsdToBdtRate();
+    const priceText = typeof input.price === "string" ? input.price.trim() : "";
+
+    if (priceText) {
+        const numeric = extractPositiveNumber(priceText);
+        if (numeric !== null) {
+            if (/৳|bdt|tk/i.test(priceText)) {
+                const bdt = Math.max(1, Math.round(numeric));
+                const usd = Math.max(0.01, roundUsd(bdt / exchangeRate));
+                return { usd, bdt, exchangeRate };
+            }
+            const usd = Math.max(0.01, roundUsd(numeric));
+            const bdt = Math.max(1, Math.round(usd * exchangeRate));
+            return { usd, bdt, exchangeRate };
+        }
+    }
+
+    if (
+        typeof input.priceAmount === "number" &&
+        Number.isFinite(input.priceAmount) &&
+        input.priceAmount > 0
+    ) {
+        const bdt = Math.max(1, Math.round(input.priceAmount));
+        const usd = Math.max(0.01, roundUsd(bdt / exchangeRate));
+        return { usd, bdt, exchangeRate };
+    }
+
+    return null;
+}
+
+export function methodCurrencyFor(method: PaymentMethodId): PaymentCurrency {
+    return method === "stripe" || method === "stripe_demo" ? "USD" : "BDT";
+}
+
+export function computeMethodCharge(
+    method: PaymentMethodId,
+    amounts: ResolvedBookingAmounts,
+): ComputedMethodCharge {
+    const currency = methodCurrencyFor(method);
+    if (currency === "USD") {
+        return {
+            currency: "USD",
+            amount: amounts.usd,
+            baseAmountUsd: amounts.usd,
+            exchangeRate: amounts.exchangeRate,
+            amountBasis: "service_price",
+        };
+    }
+    return {
+        currency: "BDT",
+        amount: amounts.bdt,
+        baseAmountUsd: amounts.usd,
+        exchangeRate: amounts.exchangeRate,
+        amountBasis: "converted_bdt",
+    };
 }
 
 export function getPaymentConfig(
@@ -141,16 +250,16 @@ export function getPaymentConfig(
     const paymentEnv = process.env.PAYMENT_ENV?.trim().toUpperCase() || "";
     const simulatorEnabled =
         process.env.PAYMENT_SIMULATOR_ENABLED?.trim().toLowerCase() === "true";
-    const amount = readDemoAmount();
+    const exchangeRate = getUsdToBdtRate();
 
     if (nodeEnv === "production") {
         return {
             enabled: false,
             environment: "TEST",
             simulatorEnabled,
-            amount,
+            exchangeRate,
             currency: "BDT",
-            amountBasis: "configured_test_demo",
+            amountBasis: "service_price",
             reason: "disabled_in_production",
         };
     }
@@ -159,9 +268,9 @@ export function getPaymentConfig(
             enabled: false,
             environment: "TEST",
             simulatorEnabled,
-            amount,
+            exchangeRate,
             currency: "BDT",
-            amountBasis: "configured_test_demo",
+            amountBasis: "service_price",
             reason: "not_test_database",
         };
     }
@@ -170,9 +279,9 @@ export function getPaymentConfig(
             enabled: false,
             environment: "TEST",
             simulatorEnabled,
-            amount,
+            exchangeRate,
             currency: "BDT",
-            amountBasis: "configured_test_demo",
+            amountBasis: "service_price",
             reason: "payment_env_not_test",
         };
     }
@@ -181,21 +290,10 @@ export function getPaymentConfig(
             enabled: false,
             environment: "TEST",
             simulatorEnabled,
-            amount,
+            exchangeRate,
             currency: "BDT",
-            amountBasis: "configured_test_demo",
+            amountBasis: "service_price",
             reason: "simulator_disabled",
-        };
-    }
-    if (amount === null) {
-        return {
-            enabled: false,
-            environment: "TEST",
-            simulatorEnabled,
-            amount: null,
-            currency: "BDT",
-            amountBasis: "configured_test_demo",
-            reason: "demo_amount_not_configured",
         };
     }
 
@@ -203,9 +301,9 @@ export function getPaymentConfig(
         enabled: true,
         environment: "TEST",
         simulatorEnabled,
-        amount,
+        exchangeRate,
         currency: "BDT",
-        amountBasis: "configured_test_demo",
+        amountBasis: "service_price",
         reason: null,
     };
 }
@@ -290,7 +388,7 @@ export function getPaymentMethodAvailability(
             simulated: method.mode === "simulated",
             environment:
                 method.mode === "real" && stripeMode === "LIVE" ? "LIVE" : "TEST",
-            currency: "BDT" as const,
+            currency: methodCurrencyFor(method.id),
         };
     });
 }
@@ -338,8 +436,9 @@ export function getPaymentMethodsPayload(
         enabled: availableMethods.length > 0,
         environment,
         currency: "BDT",
-        amount: simulator.amount,
-        amountBasis: "configured_test_demo",
+        exchangeRate: simulator.exchangeRate,
+        amount: null,
+        amountBasis: "service_price",
         simulated:
             availableMethods.length > 0 &&
             availableMethods.every((method) => method.simulated),

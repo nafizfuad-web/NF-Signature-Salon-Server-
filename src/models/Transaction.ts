@@ -1,5 +1,9 @@
 import mongoose, { Schema, type Model, type Types } from "mongoose";
-import { PAYMENT_METHOD_IDS, type PaymentMethodId } from "../config/payment";
+import {
+    PAYMENT_METHOD_IDS,
+    type PaymentCurrency,
+    type PaymentMethodId,
+} from "../config/payment";
 
 export const PAYMENT_STATUSES = [
     "pending",
@@ -53,10 +57,13 @@ export type PaymentProvider = (typeof PAYMENT_PROVIDERS)[number];
 export const AMOUNT_BASES = [
     "configured_test_demo",
     "service_price",
+    "converted_bdt",
 ] as const;
 export type AmountBasis = (typeof AMOUNT_BASES)[number];
 
 export interface TransactionFields {
+    transactionId?: string;
+    invoiceNumber?: string;
     appointment: Types.ObjectId;
     customer: Types.ObjectId;
     service?: Types.ObjectId;
@@ -65,7 +72,9 @@ export interface TransactionFields {
     appointmentTime: string;
     displayPrice?: string;
     amount: number;
-    currency: "BDT";
+    currency: PaymentCurrency;
+    baseAmountUsd?: number;
+    exchangeRate?: number;
     amountBasis: AmountBasis;
     paymentMethod: PaymentMethodId;
     provider: PaymentProvider;
@@ -79,6 +88,9 @@ export interface TransactionFields {
     environment: "TEST" | "LIVE";
     simulated: boolean;
     simulationOutcome?: SimulationOutcome;
+    verificationAttempts?: number;
+    verifiedAt?: Date;
+    idempotencyKey?: string;
     failureReason?: string;
     settlementState: SettlementState;
     settlementOutcome?: SimulationOutcome;
@@ -103,6 +115,16 @@ export interface TransactionFields {
 
 const transactionSchema = new Schema<TransactionFields>(
     {
+        transactionId: {
+            type: String,
+            trim: true,
+            maxlength: 120,
+        },
+        invoiceNumber: {
+            type: String,
+            trim: true,
+            maxlength: 80,
+        },
         appointment: {
             type: Schema.Types.ObjectId,
             ref: "Appointment",
@@ -146,9 +168,17 @@ const transactionSchema = new Schema<TransactionFields>(
         },
         currency: {
             type: String,
-            enum: ["BDT"],
+            enum: ["USD", "BDT"],
             required: true,
             default: "BDT",
+        },
+        baseAmountUsd: {
+            type: Number,
+            min: 0,
+        },
+        exchangeRate: {
+            type: Number,
+            min: 0,
         },
         amountBasis: {
             type: String,
@@ -215,6 +245,19 @@ const transactionSchema = new Schema<TransactionFields>(
         simulationOutcome: {
             type: String,
             enum: SIMULATION_OUTCOMES,
+        },
+        verificationAttempts: {
+            type: Number,
+            default: 0,
+            min: 0,
+        },
+        verifiedAt: {
+            type: Date,
+        },
+        idempotencyKey: {
+            type: String,
+            trim: true,
+            maxlength: 160,
         },
         failureReason: {
             type: String,
@@ -317,6 +360,14 @@ transactionSchema.index(
 );
 transactionSchema.index(
     { settledAppointmentId: 1 },
+    { unique: true, sparse: true },
+);
+transactionSchema.index(
+    { transactionId: 1 },
+    { unique: true, sparse: true },
+);
+transactionSchema.index(
+    { idempotencyKey: 1 },
     { unique: true, sparse: true },
 );
 

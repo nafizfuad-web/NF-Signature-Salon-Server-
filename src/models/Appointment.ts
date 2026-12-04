@@ -38,7 +38,7 @@ export interface AppointmentFields {
     customerName: string;
     customerEmail: string;
     customerPhone?: string;
-    paymentStatus?: "unpaid" | "pending" | "paid";
+    paymentStatus?: "unpaid" | "pending" | "processing" | "paid" | "failed" | "refunded";
     paymentMethod?: PaymentMethodId;
     paidAt?: Date;
     latestTransactionId?: Types.ObjectId;
@@ -150,7 +150,7 @@ const appointmentSchema = new Schema<AppointmentFields>(
         },
         paymentStatus: {
             type: String,
-            enum: ["unpaid", "pending", "paid"],
+            enum: ["unpaid", "pending", "processing", "paid", "failed", "refunded"],
         },
         paymentMethod: {
             type: String,

@@ -4,6 +4,7 @@
 // events. Never trusts payment success information sent only by the frontend.
 // All payment state changes are driven by verified Stripe webhook events.
 
+import crypto from "node:crypto";
 import type { Request, Response } from "express";
 import { createHash } from "node:crypto";
 import Stripe from "stripe";
@@ -16,6 +17,7 @@ import AuditLog from "../models/AuditLog";
 import WebhookEvent from "../models/WebhookEvent";
 import type { AuthRequest } from "../middleware/authMiddleware";
 import { getServerConfig } from "../config/env";
+import { getUsdToBdtRate, resolveBookingAmounts } from "../config/payment";
 import { formatAppointment, formatTransaction } from "../lib/serializers";
 import {
     isPaymentStateError,
@@ -134,8 +136,8 @@ export async function createStripeCheckoutSession(
             fail(res, 404, "We could not find that appointment.");
             return;
         }
-        if (appointment.status !== "confirmed") {
-            fail(res, 409, "Only confirmed appointments can be paid.");
+        if (appointment.status !== "confirmed" && appointment.status !== "pending") {
+            fail(res, 409, "Cancelled or completed appointments cannot be paid.");
             return;
         }
         if ((appointment.paymentStatus ?? "unpaid") === "paid") {
@@ -163,18 +165,30 @@ export async function createStripeCheckoutSession(
             return;
         }
 
-        let amount = appointment.priceAmount ?? 0;
-        if (!amount && appointment.service) {
+        const exchangeRate = getUsdToBdtRate();
+        let amounts = resolveBookingAmounts({
+            price: appointment.price,
+            priceAmount: appointment.priceAmount,
+            exchangeRate,
+        });
+        if (!amounts && appointment.service) {
             const service = (await Service.findById(appointment.service)
-                .select("priceAmount")
-                .lean()) as { priceAmount?: number } | null;
-            amount = service?.priceAmount ?? 0;
+                .select("price priceAmount")
+                .lean()) as { price?: string; priceAmount?: number } | null;
+            if (service) {
+                amounts = resolveBookingAmounts({
+                    price: service.price,
+                    priceAmount: service.priceAmount,
+                    exchangeRate,
+                });
+            }
         }
-        if (!Number.isInteger(amount) || amount < 1) {
-            fail(res, 409, "This appointment has no chargeable amount.");
+        if (!amounts || amounts.usd <= 0) {
+            fail(res, 409, "This appointment has no chargeable USD amount.");
             return;
         }
 
+        const unitAmountCents = Math.round(amounts.usd * 100);
         const idempotencyKey = `stripe_${appointment._id}_${customer._id}`;
 
         const session = await stripeClient.checkout.sessions.create({
@@ -182,14 +196,14 @@ export async function createStripeCheckoutSession(
             line_items: [
                 {
                     price_data: {
-                        currency: "bdt",
+                        currency: "usd",
                         product_data: {
                             name: appointment.serviceTitle,
                             ...(appointment.category
                                 ? { description: `Category: ${appointment.category}` }
                                 : {}),
                         },
-                        unit_amount: amount * 100,
+                        unit_amount: unitAmountCents,
                     },
                     quantity: 1,
                 },
@@ -207,7 +221,12 @@ export async function createStripeCheckoutSession(
             idempotencyKey,
         });
 
+        const txId = `NF-LIVE-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+        const invoiceNumber = `INV-NF-${new Date().getFullYear()}-${crypto.randomInt(100000, 999999)}`;
+
         const transactionData = {
+            transactionId: txId,
+            invoiceNumber,
             appointment: appointment._id,
             customer: appointment.customer,
             ...(appointment.service ? { service: appointment.service } : {}),
@@ -215,8 +234,10 @@ export async function createStripeCheckoutSession(
             appointmentDate: appointment.date,
             appointmentTime: appointment.time,
             ...(appointment.price ? { displayPrice: appointment.price } : {}),
-            amount,
-            currency: "BDT" as const,
+            amount: amounts.usd,
+            currency: "USD" as const,
+            baseAmountUsd: amounts.usd,
+            exchangeRate: amounts.exchangeRate,
             amountBasis: "service_price" as const,
             paymentMethod: "stripe" as const,
             provider: "stripe" as const,
@@ -237,7 +258,7 @@ export async function createStripeCheckoutSession(
         await Appointment.findOneAndUpdate(
             {
                 _id: appointment._id,
-                status: "confirmed",
+                status: { $in: ["pending", "confirmed"] },
                 paymentStatus: { $ne: "paid" },
             },
             {
@@ -515,12 +536,14 @@ async function handleCheckoutSessionCompleted(
         return;
     }
 
+    const expectedCurrency = transaction.currency.toLowerCase();
+    const expectedUnitAmount = Math.round(transaction.amount * 100);
     const amountMatches =
-        Number.isInteger(transaction.amount) &&
-        session.amount_total === transaction.amount * 100;
+        Number.isFinite(transaction.amount) &&
+        session.amount_total === expectedUnitAmount;
     const paymentVerified =
         session.payment_status === "paid" &&
-        session.currency === "bdt" &&
+        session.currency === expectedCurrency &&
         amountMatches &&
         String(transaction.appointment) === appointmentId;
 
@@ -549,7 +572,7 @@ async function handleCheckoutSessionCompleted(
         await Appointment.updateOne(
             {
                 _id: transaction.appointment,
-                status: "confirmed",
+                status: { $in: ["pending", "confirmed"] },
                 paymentStatus: "pending",
                 latestTransactionId: transaction._id,
             },
@@ -641,7 +664,7 @@ async function handleCheckoutSessionExpired(
         await Appointment.findOneAndUpdate(
             {
                 _id: transaction.appointment,
-                status: "confirmed",
+                status: { $in: ["pending", "confirmed"] },
                 paymentStatus: "pending",
             },
             {
@@ -680,7 +703,7 @@ async function handlePaymentFailed(
         await Appointment.findOneAndUpdate(
             {
                 _id: transaction.appointment,
-                status: "confirmed",
+                status: { $in: ["pending", "confirmed"] },
                 paymentStatus: "pending",
             },
             {
@@ -716,7 +739,7 @@ async function handlePaymentCanceled(
         await Appointment.findOneAndUpdate(
             {
                 _id: transaction.appointment,
-                status: "confirmed",
+                status: { $in: ["pending", "confirmed"] },
                 paymentStatus: "pending",
             },
             {

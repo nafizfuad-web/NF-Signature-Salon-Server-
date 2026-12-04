@@ -14,7 +14,10 @@ import Transaction, {
     type TransactionFields,
 } from "../models/Transaction";
 import type { AuthRequest } from "../middleware/authMiddleware";
-import { isPaymentMethodId } from "../config/payment";
+import {
+    DEFAULT_USD_TO_BDT_RATE,
+    isPaymentMethodId,
+} from "../config/payment";
 import { formatAppointment, formatTransaction } from "../lib/serializers";
 import {
     isPaymentStateError,
@@ -54,11 +57,19 @@ export async function listAdminPayments(
         );
         const method = req.query.method;
         const status = req.query.status;
+        const mode = req.query.mode;
         const search = typeof req.query.q === "string" ? req.query.q.trim() : "";
 
-        const filter: Record<string, unknown> = { environment: "TEST" };
+        const filter: Record<string, unknown> = {
+            environment: process.env.NODE_ENV === "production" ? "LIVE" : "TEST",
+        };
         if (isPaymentMethodId(method)) {
             filter.paymentMethod = method;
+        }
+        if (mode === "demo") {
+            filter.simulated = true;
+        } else if (mode === "live") {
+            filter.simulated = false;
         }
         if (
             typeof status === "string" &&
@@ -70,6 +81,8 @@ export async function listAdminPayments(
             const pattern = new RegExp(escapeRegex(search), "i");
             filter.$or = [
                 { serviceTitle: pattern },
+                { transactionId: pattern },
+                { invoiceNumber: pattern },
                 { providerReference: pattern },
                 { providerSessionId: pattern },
                 { providerPaymentIntentId: pattern },
@@ -136,17 +149,53 @@ export async function listAdminPayments(
 
         const byStatus: Record<string, number> = {};
         let settledCount = 0;
-        let settledAmount = 0;
+        let testSimulatedAmountBdt = 0;
+        let demoCount = 0;
+        let realCount = 0;
+        let testSimulatedUsdTotal = 0;
+        let testSimulatedBdtTotal = 0;
+        let realRevenueAmountBdt = 0;
+        let realRevenueUsdTotal = 0;
+        let realRevenueBdtTotal = 0;
         for (const transaction of transactions) {
             byStatus[transaction.paymentStatus] =
                 (byStatus[transaction.paymentStatus] ?? 0) + 1;
+            if (transaction.simulated) demoCount += 1;
+            else realCount += 1;
+
             if (
                 (SETTLED_PAYMENT_STATUSES as readonly string[]).includes(
                     transaction.paymentStatus,
                 )
             ) {
                 settledCount += 1;
-                settledAmount += transaction.amount;
+                if (transaction.simulated) {
+                    if (transaction.currency === "USD") {
+                        testSimulatedUsdTotal += transaction.amount;
+                        const exchangeRate =
+                            typeof transaction.exchangeRate === "number" &&
+                            transaction.exchangeRate > 0 &&
+                            Number.isFinite(transaction.exchangeRate)
+                                ? transaction.exchangeRate
+                                : DEFAULT_USD_TO_BDT_RATE;
+                        testSimulatedAmountBdt += transaction.amount * exchangeRate;
+                    } else {
+                        testSimulatedBdtTotal += transaction.amount;
+                        testSimulatedAmountBdt += transaction.amount;
+                    }
+                } else if (transaction.currency === "USD") {
+                    realRevenueUsdTotal += transaction.amount;
+                    const exchangeRate =
+                        typeof transaction.exchangeRate === "number" &&
+                        transaction.exchangeRate > 0 &&
+                        Number.isFinite(transaction.exchangeRate)
+                            ? transaction.exchangeRate
+                            : DEFAULT_USD_TO_BDT_RATE;
+                    realRevenueAmountBdt += transaction.amount * exchangeRate;
+                } else {
+                    realRevenueBdtTotal += transaction.amount;
+                    realRevenueAmountBdt += transaction.amount;
+                }
             }
         }
 
@@ -156,11 +205,17 @@ export async function listAdminPayments(
                 scope: "TEST",
                 stats: {
                     transactionCount: transactions.length,
+                    demoCount,
+                    realCount,
                     byStatus,
                     settledCount,
-                    testSimulatedAmountTotal: settledAmount,
+                    testSimulatedAmountTotal: Math.round(testSimulatedAmountBdt),
+                    testSimulatedUsdTotal: Math.round(testSimulatedUsdTotal * 100) / 100,
+                    testSimulatedBdtTotal: Math.round(testSimulatedBdtTotal),
                     currency: "BDT",
-                    realRevenueAmount: 0,
+                    realRevenueAmount: Math.round(realRevenueAmountBdt),
+                    realRevenueUsdTotal: Math.round(realRevenueUsdTotal * 100) / 100,
+                    realRevenueBdtTotal: Math.round(realRevenueBdtTotal),
                 },
                 transactions: enriched,
             },

@@ -5,6 +5,7 @@
 // payment with bKash execute/query APIs; callback query parameters are never
 // trusted by themselves.
 
+import crypto from "node:crypto";
 import type { Request, Response } from "express";
 import mongoose, { type Types } from "mongoose";
 import Appointment from "../models/Appointment";
@@ -13,6 +14,7 @@ import Transaction from "../models/Transaction";
 import AuditLog from "../models/AuditLog";
 import type { AuthRequest } from "../middleware/authMiddleware";
 import { getServerConfig } from "../config/env";
+import { getUsdToBdtRate, resolveBookingAmounts } from "../config/payment";
 import { formatAppointment, formatTransaction } from "../lib/serializers";
 import {
     isPaymentStateError,
@@ -115,8 +117,8 @@ export async function createBkashCheckoutSession(
             fail(res, 404, "We could not find that appointment.");
             return;
         }
-        if (appointment.status !== "confirmed") {
-            fail(res, 409, "Only confirmed appointments can be paid.");
+        if (appointment.status !== "confirmed" && appointment.status !== "pending") {
+            fail(res, 409, "Cancelled or completed appointments cannot be paid.");
             return;
         }
         if ((appointment.paymentStatus ?? "unpaid") === "paid") {
@@ -138,20 +140,36 @@ export async function createBkashCheckoutSession(
             return;
         }
 
-        let amount = appointment.priceAmount ?? 0;
-        if (!amount && appointment.service) {
+        const exchangeRate = getUsdToBdtRate();
+        let amounts = resolveBookingAmounts({
+            price: appointment.price,
+            priceAmount: appointment.priceAmount,
+            exchangeRate,
+        });
+        if (!amounts && appointment.service) {
             const service = (await Service.findById(appointment.service)
-                .select("priceAmount")
-                .lean()) as { priceAmount?: number } | null;
-            amount = service?.priceAmount ?? 0;
+                .select("price priceAmount")
+                .lean()) as { price?: string; priceAmount?: number } | null;
+            if (service) {
+                amounts = resolveBookingAmounts({
+                    price: service.price,
+                    priceAmount: service.priceAmount,
+                    exchangeRate,
+                });
+            }
         }
+        const amount = amounts?.bdt ?? 0;
         if (!Number.isInteger(amount) || amount < 1 || amount > 1_000_000) {
             fail(res, 409, "This appointment has no chargeable BDT amount.");
             return;
         }
 
+        const txId = `NF-LIVE-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+        const invoiceNumber = `INV-NF-${new Date().getFullYear()}-${crypto.randomInt(100000, 999999)}`;
         const merchantInvoiceNumber = `bkash_${appointment._id}_${new mongoose.Types.ObjectId().toHexString()}`;
         const transactionData = {
+            transactionId: txId,
+            invoiceNumber,
             appointment: appointment._id,
             customer: appointment.customer,
             ...(appointment.service ? { service: appointment.service } : {}),
@@ -161,7 +179,9 @@ export async function createBkashCheckoutSession(
             ...(appointment.price ? { displayPrice: appointment.price } : {}),
             amount,
             currency: "BDT" as const,
-            amountBasis: "service_price" as const,
+            baseAmountUsd: amounts?.usd,
+            exchangeRate: amounts?.exchangeRate,
+            amountBasis: "converted_bdt" as const,
             paymentMethod: "bkash" as const,
             provider: "bkash" as const,
             providerReference: merchantInvoiceNumber,
@@ -179,7 +199,7 @@ export async function createBkashCheckoutSession(
         const payableAppointment = await Appointment.findOneAndUpdate(
             {
                 _id: appointment._id,
-                status: "confirmed",
+                status: { $in: ["pending", "confirmed"] },
                 paymentStatus: { $ne: "paid" },
             },
             {
@@ -234,7 +254,7 @@ export async function createBkashCheckoutSession(
             await Appointment.updateOne(
                 {
                     _id: appointment._id,
-                    status: "confirmed",
+                    status: { $in: ["pending", "confirmed"] },
                     paymentStatus: "pending",
                     latestTransactionId: createdId,
                 },
@@ -315,7 +335,7 @@ async function closeProviderPayment(
     await Appointment.updateOne(
         {
             _id: transaction.appointment,
-            status: "confirmed",
+            status: { $in: ["pending", "confirmed"] },
             paymentStatus: "pending",
             latestTransactionId: transaction._id,
         },

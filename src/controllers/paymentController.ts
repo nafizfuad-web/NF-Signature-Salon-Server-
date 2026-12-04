@@ -3,6 +3,7 @@
 // All payment methods in this phase are internal simulators. No real Stripe,
 // bKash, or Nagad API is called and no real money is charged.
 
+import crypto from "node:crypto";
 import type { Response } from "express";
 import mongoose, { type ClientSession, type Types } from "mongoose";
 import Appointment from "../models/Appointment";
@@ -13,11 +14,15 @@ import Transaction, {
 } from "../models/Transaction";
 import type { AuthRequest } from "../middleware/authMiddleware";
 import {
+    computeMethodCharge,
     getPaymentConfig,
     getPaymentMethodsPayload,
     isPaymentMethodId,
     isSimulatedPaymentMethod,
+    resolveBookingAmounts,
+    verifyDemoVerificationCode,
     type PaymentMethodId,
+    type ResolvedBookingAmounts,
 } from "../config/payment";
 import { formatAppointment, formatTransaction } from "../lib/serializers";
 import {
@@ -55,7 +60,7 @@ function handlePaymentError(res: Response, error: unknown): boolean {
 
 function requireEnabledPayment(res: Response) {
     const config = getPaymentConfig();
-    if (!config.enabled || config.amount === null) {
+    if (!config.enabled) {
         fail(
             res,
             503,
@@ -64,6 +69,52 @@ function requireEnabledPayment(res: Response) {
         return null;
     }
     return config;
+}
+
+function generateTransactionId(prefix: "NF-DEMO" | "NF-CASH"): string {
+    const stamp = Date.now().toString(36).toUpperCase();
+    const rand = crypto.randomBytes(3).toString("hex").toUpperCase();
+    return `${prefix}-${stamp}-${rand}`;
+}
+
+function generateInvoiceNumber(): string {
+    const year = new Date().getFullYear();
+    const rand = crypto.randomInt(100000, 999999);
+    return `INV-NF-${year}-${rand}`;
+}
+
+async function resolveAppointmentAmounts(
+    appointment: {
+        service?: Types.ObjectId | unknown;
+        price?: string;
+        priceAmount?: number;
+    },
+    exchangeRate?: number,
+): Promise<ResolvedBookingAmounts | null> {
+    const direct = resolveBookingAmounts({
+        price: appointment.price,
+        priceAmount: appointment.priceAmount,
+        exchangeRate,
+    });
+    if (direct) return direct;
+
+    if (appointment.service) {
+        const service = (await Service.findById(appointment.service)
+            .select("price priceAmount")
+            .lean()) as { price?: string; priceAmount?: number } | null;
+        if (service) {
+            return resolveBookingAmounts({
+                price: service.price,
+                priceAmount: service.priceAmount,
+                exchangeRate,
+            });
+        }
+    }
+    return null;
+}
+
+function isPayableAppointmentStatus(status: string): boolean {
+    return status === "pending" || status === "confirmed";
 }
 
 async function findActiveTransaction(appointmentId: Types.ObjectId | string) {
@@ -98,7 +149,6 @@ export async function createPaymentSession(
         }
         const config = requireEnabledPayment(res);
         if (!config) return;
-        const demoAmount = config.amount;
 
         const appointmentId = req.params.appointmentId;
         if (!isValidObjectId(appointmentId)) {
@@ -108,6 +158,13 @@ export async function createPaymentSession(
 
         const body = asRecord(req.body);
         const method = body?.method;
+        const rawIdempotencyKey =
+            typeof body?.idempotencyKey === "string"
+                ? body.idempotencyKey.trim().slice(0, 120)
+                : "";
+        const scopedIdempotencyKey = rawIdempotencyKey
+            ? `${req.userId}:${rawIdempotencyKey}`
+            : undefined;
         if (!isPaymentMethodId(method)) {
             fail(res, 400, "Select a valid TEST payment method.");
             return;
@@ -115,6 +172,21 @@ export async function createPaymentSession(
         if (!isSimulatedPaymentMethod(method) && method !== "pay_at_salon") {
             fail(res, 400, "Use the provider checkout flow for this payment method.");
             return;
+        }
+
+        if (scopedIdempotencyKey) {
+            const replayedByKey = (await Transaction.findOne({
+                idempotencyKey: scopedIdempotencyKey,
+                customer: req.userId,
+            }).lean()) as TransactionLean | null;
+            if (replayedByKey) {
+                res.status(200).json({
+                    success: true,
+                    idempotentReplay: true,
+                    data: formatTransaction(replayedByKey),
+                });
+                return;
+            }
         }
 
         const appointment = (await Appointment.findOne({
@@ -125,8 +197,8 @@ export async function createPaymentSession(
             fail(res, 404, "We could not find that appointment.");
             return;
         }
-        if (appointment.status !== "confirmed") {
-            fail(res, 409, "Only confirmed appointments can be paid.");
+        if (!isPayableAppointmentStatus(appointment.status)) {
+            fail(res, 409, "Cancelled or completed appointments cannot be paid.");
             return;
         }
         if ((appointment.paymentStatus ?? "unpaid") === "paid") {
@@ -136,33 +208,60 @@ export async function createPaymentSession(
 
         const existingActive = await findActiveTransaction(appointment._id);
         if (existingActive) {
-            res.status(200).json({
-                success: true,
-                idempotentReplay: true,
-                data: formatTransaction(existingActive),
-            });
-            return;
+            if (
+                existingActive.paymentStatus === "processing" ||
+                existingActive.settlementState === "in_progress"
+            ) {
+                fail(res, 409, "A payment is already being processed for this appointment.");
+                return;
+            }
+            if (existingActive.paymentMethod === method) {
+                res.status(200).json({
+                    success: true,
+                    idempotentReplay: true,
+                    data: formatTransaction(existingActive),
+                });
+                return;
+            }
+            if (existingActive.simulated && existingActive.paymentStatus === "pending") {
+                await Transaction.updateOne(
+                    {
+                        _id: existingActive._id,
+                        paymentStatus: "pending",
+                        settlementState: "idle",
+                    },
+                    {
+                        $set: {
+                            paymentStatus: "cancelled",
+                            settlementState: "committed",
+                            settlementOutcome: "cancelled",
+                            failureReason: "payment_method_switched",
+                        },
+                        $unset: { activeAppointmentId: 1 },
+                    },
+                );
+            } else {
+                res.status(200).json({
+                    success: true,
+                    idempotentReplay: true,
+                    data: formatTransaction(existingActive),
+                });
+                return;
+            }
         }
 
-        let amount = demoAmount ?? 0;
-        let amountBasis: "configured_test_demo" | "service_price" =
-            "configured_test_demo";
-        if (method === "pay_at_salon") {
-            amount = appointment.priceAmount ?? 0;
-            if (!amount && appointment.service) {
-                const service = (await Service.findById(appointment.service)
-                    .select("priceAmount")
-                    .lean()) as { priceAmount?: number } | null;
-                amount = service?.priceAmount ?? 0;
-            }
-            amountBasis = "service_price";
-        }
-        if (!Number.isInteger(amount) || amount < 1) {
+        const amounts = await resolveAppointmentAmounts(appointment, config.exchangeRate);
+        if (!amounts) {
             fail(res, 409, "This appointment has no chargeable amount.");
             return;
         }
+        const charge = computeMethodCharge(method, amounts);
+        const txId = generateTransactionId(method === "pay_at_salon" ? "NF-CASH" : "NF-DEMO");
+        const invoiceNumber = generateInvoiceNumber();
 
         const transactionData: TransactionFields = {
+            transactionId: txId,
+            invoiceNumber,
             appointment: appointment._id,
             customer: appointment.customer,
             ...(appointment.service ? { service: appointment.service } : {}),
@@ -170,17 +269,21 @@ export async function createPaymentSession(
             appointmentDate: appointment.date,
             appointmentTime: appointment.time,
             ...(appointment.price ? { displayPrice: appointment.price } : {}),
-            amount,
-            currency: "BDT",
-            amountBasis,
+            amount: charge.amount,
+            currency: charge.currency,
+            baseAmountUsd: charge.baseAmountUsd,
+            exchangeRate: charge.exchangeRate,
+            amountBasis: charge.amountBasis,
             paymentMethod: method,
             provider: method === "pay_at_salon" ? "salon_cash" : "internal_simulator",
-            providerReference: `demo_${method}_${new mongoose.Types.ObjectId().toHexString()}`,
+            providerReference: txId,
+            ...(scopedIdempotencyKey ? { idempotencyKey: scopedIdempotencyKey } : {}),
             paymentStatus: method === "pay_at_salon" ? "cash_pending" : "pending",
             environment: "TEST",
             simulated: true,
             settlementState: "idle",
             settlementAttempts: 0,
+            verificationAttempts: 0,
             activeAppointmentId: appointment._id,
         };
 
@@ -191,8 +294,8 @@ export async function createPaymentSession(
                           .session(session)
                           .lean()) as AppointmentLean | null)
                     : appointment;
-                if (!fresh || fresh.status !== "confirmed") {
-                    throw new Error("appointment_not_confirmed");
+                if (!fresh || !isPayableAppointmentStatus(fresh.status)) {
+                    throw new Error("appointment_not_payable");
                 }
                 if ((fresh.paymentStatus ?? "unpaid") === "paid") {
                     throw new Error("appointment_already_paid");
@@ -207,7 +310,7 @@ export async function createPaymentSession(
                 const updated = (await Appointment.findOneAndUpdate(
                     {
                         _id: appointment._id,
-                        status: "confirmed",
+                        status: { $in: ["pending", "confirmed"] },
                         paymentStatus: { $ne: "paid" },
                     },
                     {
@@ -254,8 +357,8 @@ export async function createPaymentSession(
             }
         }
         if (handlePaymentError(res, error)) return;
-        if (error instanceof Error && error.message === "appointment_not_confirmed") {
-            fail(res, 409, "Only confirmed appointments can be paid.");
+        if (error instanceof Error && error.message === "appointment_not_payable") {
+            fail(res, 409, "Cancelled or completed appointments cannot be paid.");
             return;
         }
         if (error instanceof Error && error.message === "appointment_already_paid") {
@@ -299,6 +402,9 @@ export async function getAppointmentPayment(
             .sort({ createdAt: -1 })
             .lean()) as TransactionLean | null;
 
+        const config = getPaymentConfig();
+        const amounts = await resolveAppointmentAmounts(appointment, config.exchangeRate);
+
         res.status(200).json({
             success: true,
             data: {
@@ -313,6 +419,18 @@ export async function getAppointmentPayment(
                         ? { paidAt: appointment.paidAt.toISOString() }
                         : {}),
                 },
+                quote: amounts
+                    ? {
+                          baseAmountUsd: amounts.usd,
+                          bdtAmount: amounts.bdt,
+                          exchangeRate: amounts.exchangeRate,
+                          methods: {
+                              stripe: { currency: "USD", amount: amounts.usd },
+                              bkash: { currency: "BDT", amount: amounts.bdt },
+                              nagad: { currency: "BDT", amount: amounts.bdt },
+                          },
+                      }
+                    : null,
             },
         });
     } catch (error) {
@@ -346,6 +464,103 @@ export async function getMyTransactions(
     }
 }
 
+export async function verifyDemoPayment(
+    req: AuthRequest,
+    res: Response,
+): Promise<void> {
+    try {
+        if (!req.userId) {
+            fail(res, 401, "Please sign in to continue.");
+            return;
+        }
+        if (!requireEnabledPayment(res)) return;
+
+        const transactionId = req.params.transactionId;
+        if (!isValidObjectId(transactionId)) {
+            fail(res, 404, "We could not find that payment.");
+            return;
+        }
+
+        const existing = (await Transaction.findById(transactionId).lean()) as
+            | TransactionLean
+            | null;
+        if (!existing || String(existing.customer) !== req.userId) {
+            fail(res, 404, "We could not find that payment.");
+            return;
+        }
+
+        if (existing.paymentStatus === "succeeded" && existing.settlementState === "committed") {
+            const appointment = (await Appointment.findById(existing.appointment).lean()) as
+                | AppointmentLean
+                | null;
+            res.status(200).json({
+                success: true,
+                idempotentReplay: true,
+                data: {
+                    transaction: formatTransaction(existing),
+                    ...(appointment ? { appointment: formatAppointment(appointment) } : {}),
+                },
+            });
+            return;
+        }
+
+        if (!canSimulateTransaction(existing)) {
+            fail(res, 409, "This demo payment session is no longer active.");
+            return;
+        }
+
+        const body = asRecord(req.body);
+        const submittedCode = body?.verificationCode ?? body?.code;
+        if (!verifyDemoVerificationCode(submittedCode)) {
+            const updatedAttempt = (await Transaction.findByIdAndUpdate(
+                existing._id,
+                {
+                    $inc: { verificationAttempts: 1 },
+                    $set: { failureReason: "invalid_demo_verification_code" },
+                },
+                { new: true, lean: true },
+            )) as TransactionLean | null;
+
+            res.status(422).json({
+                success: false,
+                code: "verification_failed",
+                message:
+                    "Invalid demo verification code. Please enter the authorized sandbox code and try again.",
+                ...(updatedAttempt ? { data: { transaction: formatTransaction(updatedAttempt) } } : {}),
+            });
+            return;
+        }
+
+        await Transaction.updateOne(
+            { _id: existing._id, paymentStatus: { $in: ["pending", "processing"] } },
+            {
+                $set: { verifiedAt: new Date() },
+                $unset: { failureReason: 1 },
+            },
+        );
+
+        const result = await settleTransactionSuccess({
+            transactionId,
+            finalStatus: "succeeded",
+            requireMethod: existing.paymentMethod as PaymentMethodId,
+            allowedActiveStatuses: ["pending", "processing"],
+        });
+
+        res.status(200).json({
+            success: true,
+            idempotentReplay: result.idempotentReplay,
+            data: {
+                transaction: formatTransaction(result.transaction),
+                appointment: formatAppointment(result.appointment),
+            },
+        });
+    } catch (error) {
+        if (handlePaymentError(res, error)) return;
+        logFailure("Demo payment verification failed.", error);
+        fail(res, 500, "Unable to verify demo payment right now.");
+    }
+}
+
 export async function simulatePayment(
     req: AuthRequest,
     res: Response,
@@ -376,9 +591,53 @@ export async function simulatePayment(
             fail(res, 404, "We could not find that payment.");
             return;
         }
+
+        if (
+            outcome === "success" &&
+            existing.paymentStatus === "succeeded" &&
+            existing.settlementState === "committed"
+        ) {
+            const appointment = (await Appointment.findById(existing.appointment).lean()) as
+                | AppointmentLean
+                | null;
+            res.status(200).json({
+                success: true,
+                idempotentReplay: true,
+                data: {
+                    transaction: formatTransaction(existing),
+                    ...(appointment ? { appointment: formatAppointment(appointment) } : {}),
+                },
+            });
+            return;
+        }
+
         if (!canSimulateTransaction(existing)) {
             fail(res, 409, "This payment cannot be simulated.");
             return;
+        }
+
+        if (outcome === "success") {
+            const submittedCode = body?.verificationCode ?? body?.code;
+            if (!verifyDemoVerificationCode(submittedCode)) {
+                await Transaction.updateOne(
+                    { _id: existing._id },
+                    {
+                        $inc: { verificationAttempts: 1 },
+                        $set: { failureReason: "invalid_demo_verification_code" },
+                    },
+                );
+                res.status(422).json({
+                    success: false,
+                    code: "verification_failed",
+                    message:
+                        "Invalid demo verification code. Please enter the authorized sandbox code and try again.",
+                });
+                return;
+            }
+            await Transaction.updateOne(
+                { _id: existing._id },
+                { $set: { verifiedAt: new Date() }, $unset: { failureReason: 1 } },
+            );
         }
 
         const result =

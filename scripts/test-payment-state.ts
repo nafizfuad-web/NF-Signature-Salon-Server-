@@ -3,9 +3,12 @@
 
 import assert from "node:assert/strict";
 import {
+    computeMethodCharge,
     getPaymentConfig,
     getPaymentMethodsPayload,
     isPaymentMethodId,
+    resolveBookingAmounts,
+    verifyDemoVerificationCode,
 } from "../src/config/payment";
 import {
     appointmentPaymentStatusForTransaction,
@@ -43,25 +46,39 @@ assert.equal(isPaymentMethodId("nagad"), true);
 assert.equal(isPaymentMethodId("cash"), false);
 assert.equal(isPaymentMethodId(""), false);
 
-// Simulator is disabled unless explicitly enabled in TEST non-production.
+// Simulator is enabled when explicitly enabled in TEST non-production.
 withEnv(
     {
         NODE_ENV: "development",
         PAYMENT_ENV: "TEST",
         PAYMENT_SIMULATOR_ENABLED: "true",
-        PAYMENT_TEST_DEMO_AMOUNT_BDT: "500",
+        PAYMENT_USD_TO_BDT_RATE: "120",
+        PAYMENT_DEMO_VERIFICATION_CODE: "NF-DEMO-2026",
     },
     () => {
         const config = getPaymentConfig("nf_signature_salon_test");
         assert.equal(config.enabled, true);
-        assert.equal(config.amount, 500);
-        assert.equal(config.currency, "BDT");
+        assert.equal(config.exchangeRate, 120);
+        assert.equal(config.amountBasis, "service_price");
         const payload = getPaymentMethodsPayload("nf_signature_salon_test");
         assert.equal(payload.enabled, true);
         assert.equal(payload.environment, "TEST");
+        assert.equal(payload.exchangeRate, 120);
         assert.equal(payload.methods.length, 7);
         const available = payload.methods.filter((method) => method.available);
         assert.equal(available.length, 4);
+        assert.equal(
+            available.find((method) => method.id === "stripe_demo")?.currency,
+            "USD",
+        );
+        assert.equal(
+            available.find((method) => method.id === "bkash_demo")?.currency,
+            "BDT",
+        );
+        assert.equal(
+            available.find((method) => method.id === "nagad_demo")?.currency,
+            "BDT",
+        );
         assert.equal(
             available
                 .filter((method) => method.id.endsWith("_demo"))
@@ -73,6 +90,34 @@ withEnv(
             "cash",
         );
         assert.equal(payload.methods.some((m) => m.requiresSimulation), true);
+
+        const amounts = resolveBookingAmounts({ price: "$15" });
+        assert.deepEqual(amounts, { usd: 15, bdt: 1800, exchangeRate: 120 });
+        assert.deepEqual(computeMethodCharge("stripe_demo", amounts!), {
+            currency: "USD",
+            amount: 15,
+            baseAmountUsd: 15,
+            exchangeRate: 120,
+            amountBasis: "service_price",
+        });
+        assert.deepEqual(computeMethodCharge("bkash_demo", amounts!), {
+            currency: "BDT",
+            amount: 1800,
+            baseAmountUsd: 15,
+            exchangeRate: 120,
+            amountBasis: "converted_bdt",
+        });
+        assert.deepEqual(computeMethodCharge("nagad_demo", amounts!), {
+            currency: "BDT",
+            amount: 1800,
+            baseAmountUsd: 15,
+            exchangeRate: 120,
+            amountBasis: "converted_bdt",
+        });
+
+        assert.equal(verifyDemoVerificationCode("NF-DEMO-2026"), true);
+        assert.equal(verifyDemoVerificationCode("wrong-code"), false);
+        assert.equal(verifyDemoVerificationCode(""), false);
     },
 );
 
@@ -117,17 +162,7 @@ withEnv(
     },
 );
 
-withEnv(
-    {
-        NODE_ENV: "development",
-        PAYMENT_ENV: "TEST",
-        PAYMENT_SIMULATOR_ENABLED: "true",
-        PAYMENT_TEST_DEMO_AMOUNT_BDT: "not-a-number",
-    },
-    () => {
-        assert.equal(getPaymentConfig("nf_signature_salon_test").enabled, false);
-    },
-);
+// Non-test database is always rejected for simulator.
 
 withEnv(
     {

@@ -6,6 +6,7 @@ import {
     getMyTransactions,
     getPaymentMethods,
     simulatePayment,
+    verifyDemoPayment,
 } from "../controllers/paymentController";
 import { protect } from "../middleware/authMiddleware";
 
@@ -31,6 +32,11 @@ router.post(
 );
 router.get("/appointments/:appointmentId", getAppointmentPayment);
 router.get("/me/transactions", getMyTransactions);
+router.post(
+    "/transactions/:transactionId/verify-demo",
+    paymentAttemptLimit,
+    verifyDemoPayment,
+);
 router.post(
     "/transactions/:transactionId/simulate",
     paymentAttemptLimit,
