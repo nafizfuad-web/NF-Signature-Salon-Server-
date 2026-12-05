@@ -2,6 +2,9 @@
   "name": "salonbook-server",
   "version": "1.0.0",
   "description": "NF Signature Salon Backend API",
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "main": "dist/index.js",
   "scripts": {
     "dev": "tsx watch src/index.ts",
@@ -14,6 +17,7 @@
     "reset-password": "node scripts/reset-password.cjs"
   },
   "dependencies": {
+    "@vercel/blob": "^2.4.0",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
@@ -23,7 +27,7 @@
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.12.3",
     "multer": "^2.5.0",
-    "nodemailer": "^7.0.13",
+    "nodemailer": "^10.6.3",
     "stripe": "^23.2.0"
   },
   "devDependencies": {

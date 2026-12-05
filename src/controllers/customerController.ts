@@ -10,7 +10,11 @@ import { formatUser } from "./authController";
 import { formatAppointment } from "../lib/serializers";
 import type { AuthRequest } from "../middleware/authMiddleware";
 import { currentMinutes, localDateString } from "../lib/booking";
-import { deleteAvatarFile } from "../middleware/upload";
+import {
+    deleteAvatarFile,
+    saveUploadedImage,
+    UploadStorageUnavailableError,
+} from "../middleware/upload";
 import {
     asRecord,
     isDuplicateKeyError,
@@ -243,15 +247,16 @@ export async function uploadAvatar(
             return;
         }
 
+        const avatarUrl = await saveUploadedImage(file, "avatars");
         const user = await User.findById(req.userId);
         if (!user) {
-            await deleteAvatarFile(`/uploads/avatars/${file.filename}`);
+            await deleteAvatarFile(avatarUrl);
             fail(res, 404, "We could not find your account.");
             return;
         }
 
         const previousAvatar = user.avatarUrl;
-        user.avatarUrl = `/uploads/avatars/${file.filename}`;
+        user.avatarUrl = avatarUrl;
         await user.save();
 
         if (previousAvatar) {
@@ -260,6 +265,10 @@ export async function uploadAvatar(
 
         res.status(200).json({ success: true, user: formatUser(user) });
     } catch (error) {
+        if (error instanceof UploadStorageUnavailableError) {
+            fail(res, 503, error.message);
+            return;
+        }
         logFailure("Avatar upload failed.", error);
         fail(res, 500, "Unable to save your profile picture right now.");
     }

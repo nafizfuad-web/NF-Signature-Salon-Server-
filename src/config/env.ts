@@ -37,9 +37,11 @@ export interface NagadConfig {
   signatureAlgorithm: 'SHA1' | 'SHA256'
 }
 
+type NodeEnvironment = 'development' | 'test' | 'production'
+
 export interface ServerConfig {
   port: number
-  nodeEnv: string
+  nodeEnv: NodeEnvironment
   clientOrigin: string
   mongoUri: string
   jwtSecret: string
@@ -337,7 +339,15 @@ function loadNagadConfig(nodeEnv: string): NagadConfig | undefined {
 }
 
 export function loadServerConfig(): ServerConfig {
-  const nodeEnv = process.env.NODE_ENV?.trim() || 'development'
+  const nodeEnvValue = process.env.NODE_ENV?.trim() || 'development'
+  if (
+    nodeEnvValue !== 'development' &&
+    nodeEnvValue !== 'test' &&
+    nodeEnvValue !== 'production'
+  ) {
+    throw new Error('NODE_ENV must be development, test, or production.')
+  }
+  const nodeEnv = nodeEnvValue
   const mongoUri = requiredValue('MONGODB_URI')
   const jwtSecret = requiredValue('JWT_SECRET')
   const clientUrl = requiredValue('CLIENT_URL')

@@ -8,6 +8,10 @@ import Service, { SERVICE_CATEGORIES, type ServiceFields } from "../models/Servi
 import Transaction, { SETTLED_PAYMENT_STATUSES } from "../models/Transaction";
 import User, { type UserFields } from "../models/User";
 import type { AuthRequest } from "../middleware/authMiddleware";
+import {
+    saveUploadedImage,
+    UploadStorageUnavailableError,
+} from "../middleware/upload";
 import { formatAppointment, formatTransaction } from "../lib/serializers";
 import { escapeRegExp, isValidObjectId } from "../lib/validation";
 
@@ -465,8 +469,9 @@ export async function createAdminService(
             fail(res, 400, parsed.error);
             return;
         }
-        const image = req.file
-            ? `/uploads/services/${req.file.filename}`
+        const uploadedFile = req.file;
+        const image = uploadedFile
+            ? await saveUploadedImage(uploadedFile, "services")
             : parsed.value.image;
         const service = await Service.create({
             ...parsed.value,
@@ -476,6 +481,10 @@ export async function createAdminService(
         });
         res.status(201).json({ success: true, data: formatAdminService(service) });
     } catch (error) {
+        if (error instanceof UploadStorageUnavailableError) {
+            fail(res, 503, error.message);
+            return;
+        }
         logFailure("Admin service create failed.", error);
         fail(res, 500, "Unable to create this service right now.");
     }
@@ -587,7 +596,10 @@ export async function updateAdminService(
         if (body.active !== undefined) update.active = body.active === true;
         if (includes !== undefined) update.includes = includes;
         if (goodToKnow !== undefined) update.goodToKnow = goodToKnow;
-        if (req.file) update.image = `/uploads/services/${req.file.filename}`;
+        const uploadedFile = req.file;
+        if (uploadedFile) {
+            update.image = await saveUploadedImage(uploadedFile, "services");
+        }
 
         if (Object.keys(update).length === 0) {
             fail(res, 400, "No service changes were provided.");
@@ -604,6 +616,10 @@ export async function updateAdminService(
         }
         res.status(200).json({ success: true, data: formatAdminService(updated) });
     } catch (error) {
+        if (error instanceof UploadStorageUnavailableError) {
+            fail(res, 503, error.message);
+            return;
+        }
         logFailure("Admin service update failed.", error);
         fail(res, 500, "Unable to update this service right now.");
     }
@@ -619,14 +635,16 @@ export async function uploadAdminServiceImage(
             return;
         }
         const serviceId = req.params.id;
-        if (!isValidObjectId(serviceId) || !req.file) {
+        const uploadedFile = req.file;
+        if (!isValidObjectId(serviceId) || !uploadedFile) {
             fail(res, 400, "Choose an image to upload.");
             return;
         }
+        const image = await saveUploadedImage(uploadedFile, "services");
         const updated = await Service.findByIdAndUpdate(
             serviceId,
             {
-                image: `/uploads/services/${req.file.filename}`,
+                image,
                 updatedBy: new mongoose.Types.ObjectId(req.userId),
             },
             { new: true, runValidators: true },
@@ -637,6 +655,10 @@ export async function uploadAdminServiceImage(
         }
         res.status(200).json({ success: true, data: formatAdminService(updated) });
     } catch (error) {
+        if (error instanceof UploadStorageUnavailableError) {
+            fail(res, 503, error.message);
+            return;
+        }
         logFailure("Admin service image upload failed.", error);
         fail(res, 500, "Unable to upload this service image right now.");
     }
